@@ -19,6 +19,8 @@
  * along with PvZ-Portable. If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <fstream>
+#include <random>
 #include <time.h>
 #include <cstdarg>
 #include <cstdio>
@@ -837,8 +839,77 @@ void LawnApp::FinishCreateUserDialog(bool isYes)
 			{
 				mGameSelector->SyncProfile(true);
 			}
+			ChooseVersion();
 		}
 	}
+}
+
+// File userdata/rand<id>.dat: difficulty (1 easy, 2 normal, 3 free), upgrades (0/1). No file = Classic.
+static bool ReadRand(uint32_t theId, int& theMode, int& theUpgrades)
+{
+	std::ifstream aFile(GetAppDataPath(std::format("userdata/rand{}.dat", theId)));
+	return static_cast<bool>(aFile >> theMode >> theUpgrades);
+}
+
+void LawnApp::ChooseVersion()
+{
+	auto Ask = [this](const char* theTitle, const char* theText, const char* theYes, const char* theNo) {
+		return LawnMessageBox(Dialogs::DIALOG_MESSAGE, theTitle, theText, theYes, theNo, Dialog::BUTTONS_YES_NO) == Dialog::ID_YES;
+	};
+	std::string aPath = GetAppDataPath(std::format("userdata/rand{}.dat", mPlayerInfo->mId));
+	std::remove(aPath.c_str());
+	if (Ask("Version", "Choose game version", "Classic", "Randomizer")) return;
+	int aMode = 1;
+	if (!Ask("Difficulty", "Easy mode?", "Easy", "Other"))
+		aMode = Ask("Difficulty", "Normal or no restrictions?", "Normal", "No limits") ? 2 : 3;
+	int aUpgrades = Ask("Upgrades", "Free upgrade after levels x-5?", "Yes", "No") ? 1 : 0;
+	std::ofstream(aPath) << aMode << ' ' << aUpgrades;
+}
+
+int LawnApp::GetPlayedLevel()
+{
+	int aStep = mPlayerInfo->mLevel, aMode = 0, aUpgrades = 0;
+	if (aStep <= 1 || aStep >= 50 || !ReadRand(mPlayerInfo->mId, aMode, aUpgrades)) return aStep;
+	uint32_t aSeed = 2166136261u;
+	for (unsigned char c : mPlayerInfo->mName) aSeed = (aSeed ^ c) * 16777619u;
+	std::mt19937 aRand(aSeed ^ mPlayerInfo->mId);
+	bool aUsed[50] = {};
+	int aPick = 1;
+	for (int n = 2; n <= aStep; n++)
+	{
+		auto Has = [n](SeedType theSeed) {
+			for (int k = 1; k < n; k++) if (GetAwardSeedForLevel(k) == theSeed) return true;
+			return false;
+		};
+		int aGood = Has(SEED_REPEATER) + Has(SEED_FUMESHROOM) + Has(SEED_THREEPEATER) + Has(SEED_STARFRUIT) + Has(SEED_MELONPULT);
+		std::vector<int> aList, aAll;
+		for (int l = 2; l < 50; l++)
+		{
+			if (aUsed[l]) continue;
+			aAll.push_back(l);
+			int aStage = (l - 1) / 10 + 1, aSub = (l - 1) % 10 + 1;
+			if (aMode < 3 && (aStage == 3 || aStage == 4) && !Has(SEED_LILYPAD)) continue;
+			if (aMode < 3 && aStage == 5 && !Has(SEED_FLOWERPOT)) continue;
+			if (aMode == 1 && (aSub == 7 || aSub == 9) && aGood < aStage) continue;
+			aList.push_back(l);
+		}
+		// If nothing is allowed, 5-1 (pots already placed) goes first.
+		if (aList.empty()) aList.push_back(!aUsed[41] ? 41 : aAll[0]);
+		aPick = aList[aRand() % aList.size()];
+		aUsed[aPick] = true;
+	}
+	return aPick;
+}
+
+// Called after a level is won: random unowned upgrade after x-5.
+void LawnApp::GiveRandomUpgrade(int theLevel)
+{
+	int aMode = 0, aUpgrades = 0;
+	if (theLevel % 10 != 5 || !ReadRand(mPlayerInfo->mId, aMode, aUpgrades) || !aUpgrades) return;
+	std::vector<int> aList;
+	for (int i = STORE_ITEM_PLANT_GATLINGPEA; i <= STORE_ITEM_PLANT_COBCANNON; i++)
+		if (!mPlayerInfo->mPurchases[i]) aList.push_back(i);
+	if (!aList.empty()) mPlayerInfo->mPurchases[aList[rand() % aList.size()]] = 1;
 }
 
 std::string LawnApp::GetFormattedString(std::string_view theComponentId, std::string_view theDefault, ...)
@@ -1316,7 +1387,8 @@ bool LawnApp::UpdatePlayerProfileForFinishingLevel()
 		}
 		else
 		{
-			mPlayerInfo->SetLevel(mBoard->mLevel + 1);
+			GiveRandomUpgrade(mBoard->mLevel);
+			mPlayerInfo->SetLevel(mPlayerInfo->mLevel + 1);
 		}
 
 		if (!HasFinishedAdventure() && mBoard->mLevel == 34)
